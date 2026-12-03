@@ -8,8 +8,8 @@
   var ADS_CONVERSION = "AW-17617048942/1PJBCMPPxp0cEO6qu9BB";
   var SHEET_URL = "https://script.google.com/macros/s/AKfycbyP-QbHP8R7abyDzqHiG3g-k8YmJhRrWk9rDeCpxEsPwROi82c5P1OfIzPO0paQa6Xo4Q/exec";
   // Umbrella CRM — regra "LP Rio Piranhas" (separada das regras de quiz/MZ3).
-  // O script oficial da regra (index.html) expõe window.UmbrellaTrack; o endpoint abaixo é
-  // usado só como reserva se o script não carregar (ex.: bloqueador de anúncios).
+  // O script oficial da regra (index.html) só guarda a atribuição (UTMs/click IDs);
+  // o envio é feito aqui com fetch (ver sendCRM).
   var CRM_ENDPOINT = "https://crm-api.umbrellaecosystem.com.br/api/v1/webhooks/in/d6e5eaf9-bf51-46c7-bc92-5dfdfe469c4b";
   var CRM_SOURCE = "lp-riopiranhas";
   var WHATSAPP = { "Maranhão (MA)": "558695319157", "Piauí (PI)": "558694271798" };
@@ -53,12 +53,56 @@
       headers: { "Content-Type": "text/plain;charset=UTF-8" }, body: JSON.stringify(body)
     });
   }
-  /* Envia o lead para o Umbrella CRM.
-     UmbrellaTrack.submit() acrescenta sozinho: landingUrl, referrer, UTMs, gclid/fbclid,
-     cookies _fbc/_fbp e um event_id, e dispara o Lead do Meta Pixel com esse mesmo ID
-     (deduplicação com a API de Conversões feita pelo CRM). */
+  /* ---------- Umbrella CRM ----------
+     O envio é feito com fetch (sem cookies). O UmbrellaTrack.submit() do script do CRM usa
+     navigator.sendBeacon, que manda cookies (credentials: include); como a API do CRM não
+     responde "Access-Control-Allow-Credentials", o navegador bloqueava o envio em silêncio.
+     Aqui reproduzimos o que o script anexava: atribuição de primeiro/último clique, IDs de
+     anúncio, cookies do Meta, página de origem e o event_id do Lead do Meta Pixel. */
+  var AD_ID_KEYS = ["utm_id", "campaign_id", "adset_id", "ad_id", "campaignid", "adgroupid", "creative"];
+  var ATTR_KEYS = ["utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "gclid", "fbclid", "gbraid", "wbraid", "ttclid"].concat(AD_ID_KEYS);
+
+  function readCookie(name) {
+    var m = document.cookie.match(new RegExp("(?:^|; )" + name.replace(/[.$?*|{}()[\]\/+^]/g, "\$&") + "=([^;]*)"));
+    if (!m) return null;
+    try { return decodeURIComponent(m[1]); } catch (e) { return m[1]; }
+  }
+  function urlAttribution() {
+    var q = new URLSearchParams(window.location.search), out = {};
+    ATTR_KEYS.forEach(function (k) { if (q.get(k)) out[k] = q.get(k); });
+    return out;
+  }
+  function attribution() {
+    var ft = null, lt = null, cur = urlAttribution(), merged = {};
+    try { ft = JSON.parse(localStorage.getItem("_umb_ft") || "null"); } catch (e) {}
+    try { lt = JSON.parse(readCookie("_umb_lt") || "null"); } catch (e) {}
+    [ft && ft.attr, lt && lt.attr, cur].forEach(function (src) {
+      if (src) Object.keys(src).forEach(function (k) { merged[k] = src[k]; });
+    });
+    // IDs de campanha/conjunto/anúncio sempre do mesmo clique (o mais recente que tiver)
+    AD_ID_KEYS.forEach(function (k) { delete merged[k]; });
+    var sources = [cur, lt && lt.attr, ft && ft.attr];
+    for (var i = 0; i < sources.length; i++) {
+      var src = sources[i], found = false;
+      if (!src) continue;
+      AD_ID_KEYS.forEach(function (k) { if (src[k]) { merged[k] = src[k]; found = true; } });
+      if (found) break;
+    }
+    var fbc = readCookie("_fbc"), fbp = readCookie("_fbp");
+    if (!fbc && cur.fbclid) fbc = "fb.1." + Date.now() + "." + cur.fbclid;
+    if (fbc) merged._fbc = fbc;
+    if (fbp) merged._fbp = fbp;
+    return merged;
+  }
+  function newEventId() {
+    if (window.crypto && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+    return Date.now() + "-" + Math.random().toString(36).slice(2, 11);
+  }
+
   function sendCRM(lead) {
-    var data = {
+    var eventId = newEventId();
+    var data = Object.assign({}, attribution(), {
       name: lead.name,
       whatsapp: lead.phone.replace(/\D/g, ""),
       email: lead.email,
@@ -66,20 +110,25 @@
       city: lead.city,
       state: uf(lead.state),
       segment: lead.segment,
-      source: CRM_SOURCE
-    };
-    if (window.UmbrellaTrack && typeof window.UmbrellaTrack.submit === "function") {
-      window.UmbrellaTrack.submit(data);
-      return;
+      source: CRM_SOURCE,
+      landingUrl: window.location.href,
+      referrer: document.referrer || "",
+      browserEventId: eventId,
+      event_id: eventId
+    });
+    // Lead do Meta Pixel com o mesmo ID que vai para o CRM (deduplicação com a API de Conversões)
+    if (typeof window.fbq === "function") {
+      try { window.fbq("track", "Lead", {}, { eventID: eventId }); } catch (e) {}
     }
-    // Reserva: envio direto (sem o Lead do Meta, que depende do script do CRM)
-    data.landingUrl = window.location.href;
-    data.referrer = document.referrer || "";
-    Object.assign(data, utms());
-    fetch(CRM_ENDPOINT, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(data), keepalive: true
-    }).catch(function () { console.error("Envio ao CRM falhou"); });
+    return fetch(CRM_ENDPOINT, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data),
+      keepalive: true
+    }).then(function (r) {
+      if (!r.ok) console.error("CRM recusou o lead", r.status);
+      return r;
+    });
   }
 
   /* ---------- Máscaras e validação ---------- */
@@ -197,12 +246,12 @@
       done(); return toast("Não foi possível enviar os dados para a planilha.", "err");
     }
     try {
-      sendCRM({ name: d.name, phone: d.phone, email: d.email, cnpj: d.cnpj, city: city, state: state.state, segment: state.segment });
+      await sendCRM({ name: d.name, phone: d.phone, email: d.email, cnpj: d.cnpj, city: city, state: state.state, segment: state.segment });
     } catch (err) { console.error("Envio ao CRM falhou", err); }
 
     track("generate_lead", { form_name: "lead_form", segment: state.segment, state: state.state, city: city });
     trackConversion();
-    // O Lead do Meta Pixel é disparado pelo script do CRM (com event_id para deduplicação)
+    // (o Lead do Meta Pixel é disparado dentro de sendCRM, com o event_id enviado ao CRM)
     clarityLead({ state: state.state, city: city, segment: state.segment, volume: "" });
 
     done();
