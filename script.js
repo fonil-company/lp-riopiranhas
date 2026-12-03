@@ -1,12 +1,17 @@
 /* Rio Piranhas — interações e envio do formulário
-   A lógica de envio (planilha, webhook, conversões e WhatsApp) é a mesma do site atual. */
+   Envio do lead: planilha Google + Umbrella CRM (regra "LP Rio Piranhas"),
+   conversões (Google Ads, Meta Pixel, Clarity) e WhatsApp. */
 (function () {
   "use strict";
 
   /* ---------- Rastreamento ---------- */
   var ADS_CONVERSION = "AW-17617048942/1PJBCMPPxp0cEO6qu9BB";
   var SHEET_URL = "https://script.google.com/macros/s/AKfycbyP-QbHP8R7abyDzqHiG3g-k8YmJhRrWk9rDeCpxEsPwROi82c5P1OfIzPO0paQa6Xo4Q/exec";
-  var WEBHOOK_URL = "/api/webhooks/leads/cmpsco6tj00036wt3kna7cp5b";
+  // Umbrella CRM — regra "LP Rio Piranhas" (separada das regras de quiz/MZ3).
+  // O script oficial da regra (index.html) expõe window.UmbrellaTrack; o endpoint abaixo é
+  // usado só como reserva se o script não carregar (ex.: bloqueador de anúncios).
+  var CRM_ENDPOINT = "https://crm-api.umbrellaecosystem.com.br/api/v1/webhooks/in/d6e5eaf9-bf51-46c7-bc92-5dfdfe469c4b";
+  var CRM_SOURCE = "lp-riopiranhas";
   var WHATSAPP = { "Maranhão (MA)": "558695319157", "Piauí (PI)": "558694271798" };
 
   function gtagSafe() {
@@ -33,22 +38,6 @@
     };
   }
   function uf(state) { var m = state.match(/\(([^)]+)\)/); return m ? m[1] : state; }
-  function cookie(n) {
-    var c = document.cookie.split(";").find(function (s) { return s.trim().indexOf(n + "=") === 0; });
-    return c ? c.split("=").slice(1).join("=").trim() : "";
-  }
-  function metaIds() {
-    var fbc = cookie("_fbc");
-    if (!fbc) {
-      var id = new URLSearchParams(window.location.search).get("fbclid") || "";
-      fbc = id ? "fb.1." + Date.now() + "." + id : "";
-    }
-    return Object.assign({
-      fbc: fbc, fbp: cookie("_fbp"),
-      event_id: Date.now() + "-" + Math.random().toString(36).slice(2, 9)
-    }, utms());
-  }
-
   function sendSheet(d) {
     var resumo = ["Email: " + (d.email || "-"), "Cidade: " + (d.city || "-"),
       "segmento da empresa: " + (d.segment || "-"), "Categorias: " + (d.segment || "-")].join(" | ");
@@ -64,18 +53,33 @@
       headers: { "Content-Type": "text/plain;charset=UTF-8" }, body: JSON.stringify(body)
     });
   }
-  function sendWebhook(name, phone, email, doc, state, city, segment, ids) {
-    var notes = ["Segmento: " + segment, "Estado: " + state, "Cidade: " + city].join("\n");
-    var body = Object.assign({
-      phone: phone, name: name, email: email, document: doc, city: city, state: uf(state),
-      pipeline_stage: "Novo Lead", notes: notes
-    }, ids);
-    return fetch(WEBHOOK_URL, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
-    }).then(function (r) {
-      if (!r.ok) return r.json().catch(function () { return null; })
-        .then(function (data) { console.error("Webhook falhou", { status: r.status, data: data }); });
-    });
+  /* Envia o lead para o Umbrella CRM.
+     UmbrellaTrack.submit() acrescenta sozinho: landingUrl, referrer, UTMs, gclid/fbclid,
+     cookies _fbc/_fbp e um event_id, e dispara o Lead do Meta Pixel com esse mesmo ID
+     (deduplicação com a API de Conversões feita pelo CRM). */
+  function sendCRM(lead) {
+    var data = {
+      name: lead.name,
+      whatsapp: lead.phone.replace(/\D/g, ""),
+      email: lead.email,
+      document: lead.cnpj.replace(/\D/g, ""),
+      city: lead.city,
+      state: uf(lead.state),
+      segment: lead.segment,
+      source: CRM_SOURCE
+    };
+    if (window.UmbrellaTrack && typeof window.UmbrellaTrack.submit === "function") {
+      window.UmbrellaTrack.submit(data);
+      return;
+    }
+    // Reserva: envio direto (sem o Lead do Meta, que depende do script do CRM)
+    data.landingUrl = window.location.href;
+    data.referrer = document.referrer || "";
+    Object.assign(data, utms());
+    fetch(CRM_ENDPOINT, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data), keepalive: true
+    }).catch(function () { console.error("Envio ao CRM falhou"); });
   }
 
   /* ---------- Máscaras e validação ---------- */
@@ -180,10 +184,11 @@
     if (!d.name || !d.phone || !d.cnpj || !d.email) return toast("Preencha todos os campos para continuar", "err");
     if (!city) return toast("Informe sua cidade para continuar", "err");
     if (!validCnpj(d.cnpj)) { setCnpjState(true, false); return toast("CNPJ inválido. Verifique e tente novamente.", "err"); }
+    // Honeypot anti-bot: campo invisível que só robôs preenchem
+    var hp = form.querySelector('input[name="_hp"]');
+    if (hp && hp.value) return;
 
     sending = true; btn.disabled = true; btnTxt.textContent = "Enviando dados...";
-    var phoneDigits = d.phone.replace(/\D/g, "");
-    var ids = metaIds();
     function done() { sending = false; btn.disabled = cnpjBad; btnTxt.textContent = "Quero receber o catálogo agora"; }
 
     try {
@@ -192,12 +197,12 @@
       done(); return toast("Não foi possível enviar os dados para a planilha.", "err");
     }
     try {
-      await sendWebhook(d.name, phoneDigits, d.email, d.cnpj.replace(/\D/g, ""), state.state, city, state.segment, ids);
-    } catch (err) { console.error("Webhook falhou"); }
+      sendCRM({ name: d.name, phone: d.phone, email: d.email, cnpj: d.cnpj, city: city, state: state.state, segment: state.segment });
+    } catch (err) { console.error("Envio ao CRM falhou", err); }
 
     track("generate_lead", { form_name: "lead_form", segment: state.segment, state: state.state, city: city });
     trackConversion();
-    if (typeof window.fbq === "function") window.fbq("track", "Lead", {}, { eventID: ids.event_id });
+    // O Lead do Meta Pixel é disparado pelo script do CRM (com event_id para deduplicação)
     clarityLead({ state: state.state, city: city, segment: state.segment, volume: "" });
 
     done();
